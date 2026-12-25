@@ -1,0 +1,10 @@
+Package {
+    name: "doudou"
+    src: "src"
+    entry: "game.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: ["fps_*", "game_root"]
+    }
+}
