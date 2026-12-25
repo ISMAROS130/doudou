@@ -1,0 +1,608 @@
+namespace game;
+
+// Coordinates in metres, +Y up, +Z forward. All simulation runs at 120 Hz.
+// The renderer reads the C layout directly from WebAssembly memory.
+@repr(C)
+@derive(Copy)
+pub struct Bear {
+    x: f32, y: f32, z: f32, hp: f32,
+    vx: f32, stride: f32, vz: f32, timer: f32,
+    phase: f32, hit: f32, rage: f32, attack: f32,
+    // Fall from the sky, place in the giant (0 for none), climb onto it.
+    // A climb of -1 marks a bear thrown through the air at speed vy.
+    drop: f32, slot: f32, climb: f32, vy: f32,
+}
+// The giant. Mode 0 absent, 1 its bears gather, 2 it rises, 3 it fights,
+// 4 it has fallen apart. Move 1 is a swipe, 2 a leap, 3 a throw.
+@repr(C)
+@derive(Copy)
+pub struct Giant {
+    x: f32, y: f32, z: f32, hp: f32,
+    full: f32, yaw: f32, stride: f32, speed: f32,
+    mode: f32, clock: f32, attack: f32, move_: f32,
+    hit: f32, joined: f32, total: f32, rest: f32,
+    vx: f32, vz: f32, tx: f32, tz: f32,
+    slam: f32, struck: f32, rank: f32, toss: f32,
+    ache: f32, look: f32, tier: f32, spare: f32,
+    e: f32, f: f32, g: f32, h: f32,
+}
+@repr(C)
+@derive(Copy)
+pub struct Wall {
+    x: f32, y: f32, z: f32, a: f32, b: f32, c: f32,
+}
+@repr(C)
+pub struct Game {
+    x: f32, y: f32, z: f32, hp: f32,
+    vx: f32, vy: f32, vz: f32, ammo: f32,
+    reload: f32, cooldown: f32, time: f32, wave: f32,
+    count: f32, kills: f32, wait: f32, status: f32,
+    shot: f32, range: f32, hit: f32, damage: f32,
+    dx: f32, dz: f32, shots: f32, hits: f32,
+    // Speed of the player's hands relative to the world. The display raises
+    // it during slow motion. Then the last round's effect on a fallen bear.
+    pace: f32, victim: f32, pulp: f32, pulped: f32,
+    // Bears still to come this wave, how many may be on the field at once.
+    queue: f32, crowd: f32, seed: u32, body: f32,
+    giant: Giant,
+    swarm: [Bear; 32],
+    dolls: [Doll; 24],
+    mask: [u8; 6400],
+    cost: [u16; 6400],
+    todo: [u16; 6400],
+    goal: u64,
+    dirty: bool,
+    walls: [Wall; 256],
+    n: u64,
+
+}
+
+fn nobody() -> Giant {
+    Giant{x:0.0,y:0.0,z:0.0,hp:0.0,full:0.0,yaw:0.0,stride:0.0,speed:0.0,mode:0.0,clock:0.0,attack:0.0,move_:0.0,
+        hit:0.0,joined:0.0,total:0.0,rest:0.0,vx:0.0,vz:0.0,tx:0.0,tz:0.0,slam:0.0,struck:0.0,rank:0.0,toss:0.0,
+        ache:0.0,look:0.0,tier:0.0,spare:0.0,e:0.0,f:0.0,g:0.0,h:0.0}
+}
+fn cub() -> Bear {
+    Bear{x:0.0,y:0.0,z:0.0,hp:0.0,vx:0.0,stride:0.0,vz:0.0,timer:0.0,phase:0.0,hit:0.0,rage:0.0,attack:0.0,drop:0.0,slot:0.0,climb:0.0,vy:0.0}
+}
+fn empty() -> Game {
+    Game {
+        x:0.0, y:1.64, z:-8.0, hp:100.0,
+        vx:0.0, vy:0.0, vz:0.0, ammo:30.0,
+        reload:0.0, cooldown:0.0, time:0.0, wave:0.0,
+        count:0.0, kills:0.0, wait:0.0, status:0.0,
+        shot:0.0, range:0.0, hit:0.0, damage:0.0,
+        dx:0.0, dz:0.0, shots:0.0, hits:0.0,
+        pace:1.0, victim:-1.0, pulp:0.0, pulped:0.0,
+        queue:0.0, crowd:0.0, seed:7919u32, body:-1.0,
+        giant:nobody(),
+        swarm:[cub();32],
+        dolls:[Doll{
+            life:0.0,still:0.0,tint:0.0,age:0.0,thump:0.0,tx:0.0,ty:0.0,tz:0.0,
+            bones:[Bone{
+                p:V{x:0.0,y:0.0,z:0.0},q:Q{x:0.0,y:0.0,z:0.0,w:1.0},
+                v:V{x:0.0,y:0.0,z:0.0},w:V{x:0.0,y:0.0,z:0.0},
+                a:V{x:0.0,y:0.0,z:0.0},b:V{x:0.0,y:0.0,z:0.0},
+            };10],
+        };24],
+        mask:[0u8;6400],cost:[0u16;6400],todo:[0u16;6400],goal:0u64,dirty:true,
+        walls:[Wall{x:0.0,y:0.0,z:0.0,a:0.0,b:0.0,c:0.0};256],
+        n:0u64,
+    }
+}
+fn lo(a:f32,b:f32)->f32 { if a < b { a } else { b } }
+fn hi(a:f32,b:f32)->f32 { if a > b { a } else { b } }
+fn abs(a:f32)->f32 { hi(a,-a) }
+fn clamp(x:f32,a:f32,b:f32)->f32 { lo(hi(x,a),b) }
+fn len(x:f32,y:f32,z:f32)->f32 { std.f32.sqrt(x*x+y*y+z*z+0.000001) }
+fn inv(v:f32)->f32 { if abs(v)<0.00001 { 100000.0 } else { 1.0/v } }
+
+// Waves never end. Each one is longer, denser, tougher and faster.
+fn wave_size(n:f32)->f32 { std.f32.floor(1.7+2.4*n+0.15*n*n) }
+fn wave_crowd(n:f32)->f32 { lo(24.0,4.8+1.5*n) }
+// A bear stays a friendly toy until the player is this close and in sight.
+// Nothing else sets it off, not even a bullet. Until then it just walks up.
+fn wave_wake(n:f32)->f32 { lo(5.6,3.6+0.13*n) }
+fn wave_stroll(n:f32)->f32 { lo(1.9,1.02+0.06*n) }
+fn wave_grit(n:f32)->f32 { lo(8.0,3.0+std.f32.floor(n*0.25)) }
+fn wave_speed(n:f32)->f32 { lo(7.1,3.12+0.42*lo(n,3.0)+0.12*hi(0.0,n-3.0)) }
+fn wave_harm(n:f32)->f32 { lo(26.0,11.0+0.6*hi(0.0,n-3.0)) }
+fn boss_wave(n:f32)->bool { n>2.5 && n-3.0*std.f32.floor(n/3.0)<0.5 }
+
+// A free landing spot, reachable on foot, between two distances of a point.
+fn landing(mut g:Game,cx:f32,cz:f32,near:f32,far:f32,gap:f32)->V {
+    let out=vec(cx,-1.0,cz)
+    for j in 0..70u64 {
+        let a=rand(mut g)*6.283185
+        let r=near+(far-near)*rand(mut g)+0.06*j.to_f32()
+        let x=cx+std.f32.sin(a)*r; let z=cz+std.f32.cos(a)*r
+        if abs(x)>36.3 || abs(z-8.0)>36.3 || blocked(g,x,5.0,z,0.62,4.99) { continue }
+        if g.goal>0u64 && g.cost[cell(x,z)]==65535u16 { continue }
+        let space=true
+        for m in 0..32u64 {
+            let o=g.swarm[m]
+            if o.hp>0.0 && o.climb<1.0 && len(x-o.x,0.0,z-o.z)<gap { space=false }
+        }
+        if space { return vec(x,1.0,z) }
+    }
+    out
+}
+fn vacant(g:Game)->u64 {
+    for i in 0..32u64 { if g.swarm[i].hp<=0.0 { return i } }
+    32u64
+}
+fn field(g:Game)->f32 {
+    let n:f32=0.0
+    for i in 0..32u64 { if g.swarm[i].hp>0.0 && g.swarm[i].slot==0.0 { n+=1.0 } }
+    n
+}
+// Drop one bear. delay is the time before it reaches the ground.
+fn spawn(mut g:Game,i:u64,x:f32,z:f32,delay:f32,slot:f32) {
+    let k=i.to_f32()
+    let d=cub()
+    d.x=x; d.z=z; d.y=9.169
+    d.drop=delay
+    d.hp=wave_grit(g.wave)
+    d.timer= -1.7-0.8*rand(mut g)
+    d.phase=k*3.71+g.wave*0.71
+    d.slot=slot
+    g.swarm[i]=d
+}
+fn wave(mut g:Game) {
+    g.wave += 1.0
+    g.wait = 0.0
+    // A fallen giant heals everything.
+    g.hp = lo(100.0,g.hp+(if boss_wave(g.wave-1.0) { 100.0 } else { 45.0 }))
+    let look=g.giant.look
+    g.giant=nobody()
+    g.giant.look=look
+    g.crowd=wave_crowd(g.wave)
+    if boss_wave(g.wave) { summon(mut g); return }
+    let total=wave_size(g.wave)
+    g.count=total
+    g.queue=total
+    if g.wave==1.0 {
+        // The first four land in front of the player, one after another.
+        let xs:[f32;4]=[-0.59,1.94,-2.52,3.4]
+        let zs:[f32;4]=[-2.35,-0.75,1.95,4.0]
+        for i in 0..4u64 {
+            spawn(mut g,i,xs[i],zs[i],1.35+0.29*i.to_f32(),0.0)
+            g.swarm[i].timer= -1.93-0.54*i.to_f32()
+            g.queue-=1.0
+        }
+        return
+    }
+    for i in 0..32u64 {
+        if g.queue<=0.0 || i.to_f32()>=g.crowd { break }
+        let at=landing(mut g,g.x,g.z,9.0,17.0,1.5)
+        if at.y<0.0 { continue }
+        spawn(mut g,i,at.x,at.z,1.35+0.17*i.to_f32(),0.0)
+        g.queue-=1.0
+    }
+}
+// Reinforcements take the place of the fallen until the wave is spent.
+fn reinforce(mut g:Game,dt:f32) {
+    if g.queue<=0.0 || g.giant.mode==1.0 || g.giant.mode==2.0 { return }
+    g.giant.toss=hi(0.0,g.giant.toss-dt)
+    if g.giant.toss>0.0 || field(g)>=g.crowd { return }
+    let i=vacant(g)
+    if i>31u64 { return }
+    let at=landing(mut g,g.x,g.z,hi(6.5,9.0-0.2*g.wave),16.0,1.2)
+    if at.y<0.0 { return }
+    spawn(mut g,i,at.x,at.z,1.35,0.0)
+    g.queue-=1.0
+    g.giant.toss=hi(0.12,0.7-0.05*g.wave)
+}
+@export("fps_init")
+pub fn init(mut g:Game) {
+    let v = empty()
+    g.x=v.x; g.y=v.y; g.z=v.z; g.hp=v.hp
+    g.vx=0.0; g.vy=0.0; g.vz=0.0; g.ammo=30.0
+    g.reload=0.0; g.cooldown=0.0; g.time=0.0; g.wave=0.0
+    g.count=0.0; g.kills=0.0; g.status=0.0
+    g.range=0.0; g.dx=0.0; g.dz=0.0
+    g.shot=0.0; g.hit=0.0; g.damage=0.0; g.shots=0.0; g.hits=0.0
+    g.goal=0u64; g.dirty=true; g.n=0u64
+    g.pace=1.0; g.victim= -1.0; g.pulp=0.0; g.body= -1.0; g.seed=7919u32
+    for i in 0..32u64 { g.swarm[i]=v.swarm[i] }
+    for i in 0..24u64 { g.dolls[i]=v.dolls[i] }
+
+    wave(mut g)
+}
+@export("fps_wall")
+pub fn wall(mut g:Game,x:f32,y:f32,z:f32,a:f32,b:f32,c:f32) {
+    if g.n<256u64 {
+        g.walls[g.n] = Wall{x:x,y:y,z:z,a:a*0.5,b:b*0.5,c:c*0.5}
+        g.dirty=true; g.n+=1u64
+    }
+}
+
+// Slab clipping, shared by rifle, line of sight and melee reach.
+fn ray(g:Game,x:f32,y:f32,z:f32,u:f32,v:f32,w:f32,limit:f32)->f32 {
+    let ix=inv(u); let iy=inv(v); let iz=inv(w)
+    let best=limit
+    if v < -0.0001 { best=lo(best,-y*iy) }
+    for i in 0..g.n {
+        let b=g.walls[i]
+        let tx=(b.x-x)*ix; let rx=abs(ix)*b.a
+        let ty=(b.y-y)*iy; let ry=abs(iy)*b.b
+        let tz=(b.z-z)*iz; let rz=abs(iz)*b.c
+        let near=hi(hi(tx-rx,ty-ry),tz-rz)
+        let far=lo(lo(tx+rx,ty+ry),tz+rz)
+        if far>=0.0 && near<=far && near<best { best=hi(0.0,near) }
+    }
+    best
+}
+fn blocked(g:Game,x:f32,y:f32,z:f32,r:f32,h:f32)->bool {
+    for i in 0..g.n {
+        let b=g.walls[i]
+        if abs(x-b.x)<b.a+r && abs(z-b.z)<b.c+r && abs(y-b.y)<b.b+h { return true }
+    }
+    false
+}
+fn fire(mut g:Game,u:f32,v:f32,w:f32) {
+    g.cooldown=0.099
+    g.ammo-=1.0
+    g.shot=1.0
+    g.shots+=1.0
+    let best=ray(g,g.x,g.y,g.z,u,v,w,125.0)
+    g.body= -1.0
+    let target=32u64
+    let skull=false
+    let miss:f32=1.0
+    for i in 0..32u64 {
+        let d=g.swarm[i]
+        if d.hp<=0.0 || d.climb>=1.0 { continue }
+        let x=d.x-g.x; let y=d.y-g.y; let z=d.z-g.z
+        // The snout and head move ahead of the chest when the bear lunges.
+        let l=len(x,0.0,z)
+        let reach=0.009+0.065*d.rage
+        for part in 0..2u64 {
+            let head=part==1u64
+            let a=if head { x-x/l*reach } else { x }
+            let b=if head { y+0.084 } else { y-0.069 }
+            let c=if head { z-z/l*reach } else { z }
+            let t=a*u+b*v+c*w
+            if t<0.0 || t>=best+0.05 { continue }
+            if t>=best && target!=i { continue }
+            let dy=(b-t*v)*(if head { 1.02 } else { 0.79 })
+            let off=len(a-t*u,dy,c-t*w)
+            if off<0.152 {
+                best=lo(best,t)
+                // Both spheres can overlap the shot. The closer centre counts.
+                if target!=i || off<miss { skull=head; miss=off }
+                target=i
+            }
+        }
+    }
+    let big=giant_ray(g,u,v,w,best)
+    if big.x<best {
+        g.range=big.x
+        g.hits+=1.0
+        g.hit=1.0
+        wound(mut g,u,w,if big.y>0.5 { 1.6 } else { 1.0 })
+        g.giant.rank=big.y
+        return
+    }
+    g.range=best
+    if target<32u64 {
+        g.hits+=1.0
+        let d=g.swarm[target]
+        d.hp-=1.0; d.hit=0.10
+        // Only so many can be shot out of the pile before it stands. After
+        // that the rest hold on, and the rounds weaken the giant instead.
+        if d.slot>0.0 && g.giant.mode==1.0 && g.giant.spare<=0.0 && d.hp<1.0 {
+            d.hp=1.0
+            g.giant.ache=lo(g.giant.full*0.3,g.giant.ache+0.5)
+        }
+        g.hit=1.0
+        if d.hp<=0.0 {
+            // From here on the body belongs to the ragdoll solver.
+            g.hit=2.0; d.hit=0.0
+            g.victim=target.to_f32()
+            g.swarm[target]=d
+            knock(mut g,target,u,w,skull,1.0)
+            g.kills+=1.0
+            // A bear lost before the giant stands is replaced at once.
+            if d.slot>0.0 && g.giant.mode==1.0 {
+                g.giant.spare-=1.0
+                recruit(mut g,target,1.0)
+            } else { g.count-=1.0 }
+            finish(mut g)
+        } else { d.vx+=u*1.4; d.vz+=w*1.4; g.swarm[target]=d }
+    }
+    riddle(mut g,g.body,u,v,w,best)
+    if target==32u64 && g.pulp>0.0 { g.hits+=1.0 }
+}
+fn finish(mut g:Game) {
+    if g.count<=0.0 && g.wait<=0.0 { g.wait=4.0 }
+}
+
+// One flow field for the whole pack. The cells cover 80 × 80 metres.
+// Use the same clearance as movement. Never cut a diagonal through a wall.
+fn nav_x(i:u64)->f32 { (i%80u64).to_f32()-39.5 }
+fn nav_z(i:u64)->f32 { (i/80u64).to_f32()-31.5 }
+fn cell(x:f32,z:f32)->u64 {
+    clamp(x+40.0,2.0,77.0).to_u64()+clamp(z+32.0,2.0,77.0).to_u64()*80u64
+}
+fn nearby(g:Game,x:f32,z:f32)->u64 {
+    let c=cell(x,z)
+    if g.mask[c]==0u8 { return c }
+    let best:f32=100.0
+    let out=c
+    // Two cells away at most: enough to leave the gap between parked cars.
+    for i in 0..25u64 {
+        let j=c-162u64+(i/5u64)*80u64+i%5u64
+        if g.mask[j]!=0u8 { continue }
+        let cost=len(nav_x(j)-x,0.0,nav_z(j)-z)
+        if cost<best { best=cost; out=j }
+    }
+    out
+}
+fn navigation(mut g:Game) {
+    if g.dirty {
+        for j in 0..6400u64 {
+            let x=nav_x(j); let z=nav_z(j)
+            g.mask[j]=if abs(x)>37.55 || abs(z-8.0)>37.55 || blocked(g,x,0.83,z,0.47,0.82) { 1u8 } else { 0u8 }
+        }
+        g.dirty=false
+        g.goal=0u64
+    }
+    let goal=nearby(g,g.x,g.z)
+    if goal==g.goal { return }
+    g.goal=goal
+    for j in 0..6400u64 { g.cost[j]=65535u16 }
+    g.cost[goal]=0u16
+    g.todo[0u64]=goal.to_u16()
+    let last=1u64
+    let edges=[0u64,160u64,79u64,81u64]
+    for j in 0..6400u64 {
+        if j>=last { break }
+        let c=g.todo[j].to_u64()
+        for k in 0..4u64 {
+            let v=c+edges[k]-80u64
+            if g.mask[v]==0u8 && g.cost[v]==65535u16 {
+                g.cost[v]=g.cost[c]+1u16
+                g.todo[last]=v.to_u16()
+                last+=1u64
+            }
+        }
+    }
+}
+fn hurt(mut g:Game,harm:f32,x:f32,z:f32) {
+    g.hp=hi(g.hp-harm,0.0)
+    g.damage=1.0
+    g.dx=x; g.dz=z
+    if g.hp<=0.0 { g.status=2.0 }
+}
+fn chase(mut g:Game,dt:f32) {
+    navigation(mut g)
+    let top=wave_speed(g.wave)
+    let harm=wave_harm(g.wave)
+    for i in 0..32u64 {
+        let d=g.swarm[i]
+        if d.hp<=0.0 || d.climb>=1.0 { continue }
+        d.hit=hi(d.hit-dt,0.0)
+        if d.climb<0.0 { hurl(mut g,i,dt); continue }
+        // Stagger the release, then fall under gravity. Negative time is
+        // time since impact, also read by the squash and splash animations.
+        d.drop=hi(-0.6,d.drop-dt)
+        if d.drop>0.0 {
+            let age=hi(0.0,1.35-d.drop)
+            d.y=0.23+4.905*(1.35*1.35-age*age)
+            g.swarm[i]=d
+            continue
+        }
+        if d.slot>0.0 { muster(mut g,i,d,dt); continue }
+        let x=g.x-d.x; let z=g.z-d.z; let l=len(x,0.0,z)
+        let sight=ray(g,d.x,0.77,d.z,x,0.0,z,1.0)>=1.0
+        let dx=x; let dz=z
+        let c=nearby(g,d.x,d.z)
+        // Direct pursuit over open ground, gradient descent around corners.
+        if !sight || (l>1.3 && (blocked(g,d.x+x/l*0.84,0.8,d.z+z/l*0.84,0.49,0.79) || blocked(g,d.x+x/l*0.38,0.8,d.z+z/l*0.38,0.49,0.79))) {
+            let goal=c
+            let edges=[0u64,160u64,79u64,81u64]
+            for k in 0..4u64 {
+                let v=c+edges[k]-80u64
+                if g.cost[v]<g.cost[goal] { goal=v }
+            }
+            if abs(nav_x(c)-d.x)>0.62 || abs(nav_z(c)-d.z)>0.62 { goal=c }
+            dx=nav_x(goal)-d.x; dz=nav_z(goal)-d.z
+        }
+        let mag=len(dx,0.0,dz)
+        // Negative time is a friendly walk: a greeting on arrival, then slow
+        // steps towards the player. Up close it turns. Wind-up, dash, leap,
+        // recover.
+        if d.timer<0.0 {
+            d.timer=lo(-0.1,d.timer+dt)
+            if d.drop< -0.5 && l<wave_wake(g.wave) && sight { d.timer=dt*0.5 }
+        } else { d.timer+=dt }
+        if d.timer>0.0 { d.rage=lo(1.0,d.rage+dt*0.95) }
+        let speed=wave_stroll(g.wave)*(1.0+0.14*std.f32.sin(d.phase))
+        if d.timer< -0.9 || (d.timer<0.0 && d.hit>0.0) { speed=0.0 }
+        if d.timer>=0.0 && d.timer<1.17 { speed=0.0 }
+        if d.timer>=1.17 { speed=top+std.f32.sin(d.phase)*0.34 }
+        if d.drop> -0.32 { speed=0.0 }
+        let bounce=clamp((-d.drop-0.055)/0.24,0.0,1.0)
+        d.y=0.23+0.32*bounce*(1.0-bounce)
+        if d.attack>0.0 {
+            // Compress, launch along a fixed vector, slash, recoil and land.
+            let prev=d.attack
+            d.attack=hi(0.0,d.attack-dt)
+            if prev>1.28 && d.attack<=1.28 {
+                let leap=clamp((l-0.66)*2.1,0.0,4.3)
+                d.vx=x/l*leap; d.vz=z/l*leap
+            }
+            let t=clamp((1.28-d.attack)/0.96,0.0,1.0)
+            d.y=0.23+5.23*t*(1.0-t)
+            if prev>0.80 && d.attack<=0.80 {
+                if l<1.22 && sight && g.y<2.22 {
+                    hurt(mut g,harm,-x,-z)
+                }
+                d.vx= -x/l*2.15; d.vz= -z/l*2.15
+            }
+            if d.attack<0.32 { d.vx*=1.0-16.8*dt; d.vz*=1.0-16.8*dt }
+        } else if l<2.36 && sight && d.timer>=1.17 {
+            d.attack=1.45
+            d.vx=0.0; d.vz=0.0
+        } else {
+            let ax=dx*speed/mag; let az=dz*speed/mag
+            for j in 0..32u64 {
+                let other=g.swarm[j]
+                if j==i || other.hp<=0.0 || other.drop>0.0 || other.climb!=0.0 { continue }
+                let sx=d.x-other.x; let sz=d.z-other.z
+                let dist=len(sx,0.0,sz)
+                let push=hi(0.0,0.68-dist)*6.5/dist
+                ax+=sx*push; az+=sz*push
+            }
+            if l<1.25 { ax-=x/l*4.8; az-=z/l*4.8 }
+            d.vx+=(ax-d.vx)*dt*13.0; d.vz+=(az-d.vz)*dt*13.0
+        }
+        let xx=clamp(d.x+d.vx*dt,-37.5,37.5)
+        let zz=clamp(d.z+d.vz*dt,-29.5,45.5)
+        // A bear that somehow ended up inside an obstacle may walk out of it.
+        let caught=blocked(g,d.x,0.8,d.z,0.39,0.79)
+        if caught || !blocked(g,xx,0.8,d.z,0.39,0.79) { d.x=xx } else { d.vx=0.0 }
+        if caught || !blocked(g,d.x,0.8,zz,0.39,0.79) { d.z=zz } else { d.vz=0.0 }
+        if d.attack<=0.0 { d.stride+=dt*len(d.vx,0.0,d.vz)*(if d.rage<0.5 { 9.6 } else { 6.55 }) }
+        g.swarm[i]=d
+    }
+}
+
+// Input bits: fire, reload, sprint, jump, aim. Axis vector is camera relative.
+@export("fps_tick")
+pub fn tick(mut g:Game,dt:f32,yaw:f32,pitch:f32,right:f32,forward:f32,keys:u32) {
+    g.shot=0.0; g.hit=0.0; g.damage=0.0; g.pulp=0.0; g.victim= -1.0; g.body= -1.0; g.giant.slam=0.0
+    if g.status!=0.0 { return }
+    g.time+=dt
+    // Bodies move first, so a fresh kill reaches the display untouched.
+    dolls(mut g,dt)
+    if g.wait>0.0 {
+        g.wait-=dt
+        if g.wait<=0.0 {
+            wave(mut g)
+        }
+    }
+    g.giant.look=yaw
+    let sy=std.f32.sin(yaw); let cy=std.f32.cos(yaw)
+    let speed=if (keys&16u32)!=0u32 { 3.2 } else if (keys&4u32)!=0u32 { 8.3 } else { 5.3 }
+    let s=speed/hi(1.0,len(right,0.0,forward))
+    let acc=lo(1.0,dt*16.0)
+    g.vx+=((right*cy+forward*sy)*s-g.vx)*acc
+    g.vz+=((forward*cy-right*sy)*s-g.vz)*acc
+    if (keys&8u32)!=0u32 && g.y<=1.64 { g.vy=5.1 }
+    g.vy-=dt*16.0
+    g.y=hi(1.64,g.y+dt*g.vy)
+    if g.y<=1.64 { g.vy=0.0 }
+    let xx=clamp(g.x+dt*g.vx,-37.6,37.6)
+    let zz=clamp(g.z+dt*g.vz,-29.6,45.6)
+    if !blocked(g,xx,g.y-0.71,g.z,0.33,0.93) { g.x=xx } else { g.vx=0.0 }
+    if !blocked(g,g.x,g.y-0.71,zz,0.33,0.93) { g.z=zz } else { g.vz=0.0 }
+    g.cooldown=hi(0.0,g.cooldown-dt)
+    if g.reload>0.0 {
+        g.reload=hi(0.0,g.reload-dt*g.pace)
+        if g.reload<=0.0 { g.ammo=30.0 }
+    } else if g.ammo<1.0 || (keys&2u32)!=0u32 {
+        g.reload=1.2
+    } else if (keys&1u32)!=0u32 && g.cooldown<=0.0 {
+        let cp=std.f32.cos(pitch)
+        fire(mut g,sy*cp,std.f32.sin(pitch),cy*cp)
+    }
+    reinforce(mut g,dt)
+    chase(mut g,dt)
+    stalk(mut g,dt)
+}
+@export("fps_size")
+pub fn size()->u32 { std.mem.size_of<Game>().to_u32() }
+@export("game_root")
+pub fn root(flag:u32)->u32 {
+    if flag==7u32 {
+        let g=empty()
+        init(mut g)
+        wall(mut g,0.0,0.0,0.0,0.0,0.0,0.0)
+        tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32)
+    }
+    size()
+}
+
+test "cover blocks rifle and movement" {
+    let g=empty()
+    init(mut g)
+    wall(mut g,0.0,2.0,-5.0,4.0,4.0,1.0)
+    for _ in 0..120u64 { tick(mut g,0.008,0.0,0.0,0.0,1.0,1u32) }
+    assert g.range<3.0 && g.hits==0.0
+    assert g.z< -5.8 && g.z> -6.0
+    assert g.ammo==20.0
+}
+test "kill and reload" {
+    let g=empty()
+    init(mut g)
+    for _ in 0..3u64 {
+        let d=g.swarm[0u64]
+        let l=len(d.x,d.y-g.y,d.z-g.z)
+        fire(mut g,d.x/l,(d.y-g.y)/l,(d.z-g.z)/l)
+    }
+    assert g.count==3.0 && g.kills==1.0
+    tick(mut g,0.009,0.0,0.0,0.0,0.0,2u32)
+    for _ in 0..260u64 { tick(mut g,0.009,0.0,0.0,0.0,0.0,0u32) }
+    assert g.ammo==30.0
+}
+
+test "bear stays friendly until the player is close" {
+    let g=empty()
+    init(mut g)
+    for i in 1..32u64 { g.swarm[i].hp=0.0 }
+    g.queue=0.0
+    g.swarm[0u64].x=0.0; g.swarm[0u64].z=4.0
+    assert g.swarm[0u64].y>9.0
+    for _ in 0..450u64 { tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32) }
+    // Landed, greeted, on its way, still a toy, even after a bullet.
+    let l=g.swarm[0u64].z-g.z
+    assert l<11.8 && l>5.0 && g.swarm[0u64].rage==0.0
+    g.swarm[0u64].hit=0.1; g.swarm[0u64].hp-=1.0
+    for _ in 0..100u64 { tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32) }
+    assert g.swarm[0u64].rage==0.0 && g.hp==100.0
+    for _ in 0..900u64 {
+        if g.swarm[0u64].rage>0.0 { break }
+        tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32)
+    }
+    let near=g.swarm[0u64].z-g.z
+    assert g.swarm[0u64].rage>0.0 && near<3.8 && near>3.2
+    for _ in 0..70u64 { tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32) }
+    assert g.swarm[0u64].rage<1.0 && g.hp==100.0
+    for _ in 0..300u64 { tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32) }
+    assert g.swarm[0u64].rage==1.0 && g.hp<100.0
+}
+
+test "close cover stops melee across wall" {
+    let g=empty()
+    init(mut g)
+    g.swarm[0u64].x=0.0
+    g.swarm[0u64].z= -6.6
+    g.swarm[0u64].timer=2.0
+    g.swarm[0u64].rage=1.0
+    g.swarm[0u64].drop= -0.6
+    g.swarm[0u64].attack=0.82
+    wall(mut g,0.0,1.0,-7.3,4.0,2.0,0.25)
+    for _ in 0..9u64 { tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32) }
+    assert g.hp==100.0
+}
+
+test "drop stagger and dodge a committed leap" {
+    let g=empty()
+    init(mut g)
+    for _ in 0..140u64 { tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32) }
+    assert g.swarm[0u64].drop<=0.0 && g.swarm[1u64].drop>0.0
+    assert g.swarm[0u64].y<0.24 && g.swarm[1u64].y>2.0
+    for i in 1..32u64 { g.swarm[i].hp=0.0 }
+    g.queue=0.0
+    for _ in 0..900u64 {
+        tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32)
+        if g.swarm[0u64].attack>1.24 && g.swarm[0u64].attack<1.28 { break }
+    }
+    assert g.swarm[0u64].attack>1.24
+    for _ in 0..49u64 { tick(mut g,0.01,0.0,0.0,1.0,0.0,0u32) }
+    assert g.swarm[0u64].y>1.5 && g.hp==100.0
+    for _ in 0..51u64 { tick(mut g,0.01,0.0,0.0,1.0,0.0,0u32) }
+    assert g.swarm[0u64].y<0.24
+}

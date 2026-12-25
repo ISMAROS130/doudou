@@ -1,0 +1,331 @@
+namespace game;
+
+// Every third wave the bears stop chasing the player. They run to one spot,
+// climb on each other and stand up as a single bear the size of a man.
+// Wounds knock its bears off one by one. The last hit scatters the rest.
+
+fn summon(mut g:Game) {
+    let k=std.f32.floor(g.wave/3.0+0.1)
+    let look=g.giant.look
+    let best=vec(0.0,-1.0,0.0)
+    // In front of the player if there is room, in plain sight.
+    for j in 0..90u64 {
+        let wide=0.35+0.032*j.to_f32()
+        let a=look+wide*(rand(mut g)*2.0-1.0)
+        let r=6.6+2.6*rand(mut g)+0.03*j.to_f32()
+        let x=g.x+std.f32.sin(a)*r; let z=g.z+std.f32.cos(a)*r
+        if abs(x)>35.0 || abs(z-8.0)>35.0 || blocked(g,x,1.0,z,1.15,0.99) { continue }
+        if ray(g,g.x,1.2,g.z,x-g.x,0.0,z-g.z,1.0)<1.0 { continue }
+        best=vec(x,1.0,z)
+        break
+    }
+    if best.y<0.0 { best=landing(mut g,g.x,g.z,5.0,14.0,1.0) }
+    g.giant.x=best.x; g.giant.z=best.z
+    g.giant.yaw=std.f32.atan2(best.x-g.x,best.z-g.z)
+    g.giant.mode=1.0
+    g.giant.tier=k
+    g.giant.total=lo(16.0,10.0+2.0*k)
+    g.giant.spare=6.0
+    g.giant.full=90.0+45.0*(k-1.0)+5.0*(k-1.0)*(k-1.0)
+    g.giant.hp=g.giant.full
+    let guard=std.f32.floor(wave_size(g.wave)*0.4)
+    g.queue=guard
+    g.count=g.giant.total+guard
+    g.crowd=lo(14.0,2.0+2.0*k)
+    for i in 0..32u64 { g.swarm[i].hp=0.0 }
+    for i in 0..g.giant.total.to_u64() { recruit(mut g,32u64,1.35+0.075*i.to_f32()) }
+}
+// One more bear for the pile, in any place except the one just emptied.
+fn recruit(mut g:Game,except:u64,delay:f32) {
+    let at=landing(mut g,g.giant.x,g.giant.z,1.7,4.6,0.72)
+    for i in 0..32u64 {
+        if i==except || g.swarm[i].hp>0.0 { continue }
+        spawn(mut g,i,if at.y<0.0 { g.giant.x } else { at.x },if at.y<0.0 { g.giant.z } else { at.z },delay,100.0)
+        return
+    }
+}
+// On the ground, slot 100 means still running. The next free place is given
+// on arrival, from the feet up.
+fn muster(mut g:Game,i:u64,b:Bear,dt:f32) {
+    let d=b
+    let x=g.giant.x-d.x; let z=g.giant.z-d.z; let l=len(x,0.0,z)
+    if d.climb>0.0 {
+        // Toys until they hold on. The curse takes them as they climb.
+        d.climb=lo(1.0,d.climb+dt*2.3)
+        d.rage=d.climb
+        g.swarm[i]=d
+        return
+    }
+    let bounce=clamp((-d.drop-0.055)/0.24,0.0,1.0)
+    d.y=0.23+0.32*bounce*(1.0-bounce)
+    if (l<1.15 || g.giant.clock>8.0) && g.giant.rest<=0.0 && d.drop< -0.4 {
+        g.giant.joined+=1.0
+        g.giant.rest=0.15
+        d.slot=g.giant.joined
+        d.climb=0.001
+        g.swarm[i]=d
+        return
+    }
+    let speed:f32=if d.drop> -0.45 || l<0.95 { 0.0 } else { 4.9 }
+    let ax=x/l*speed; let az=z/l*speed
+    for j in 0..32u64 {
+        let other=g.swarm[j]
+        if j==i || other.hp<=0.0 || other.drop>0.0 || other.climb!=0.0 { continue }
+        let sx=d.x-other.x; let sz=d.z-other.z
+        let dist=len(sx,0.0,sz)
+        let push=hi(0.0,0.44-dist)*7.0/dist
+        ax+=sx*push; az+=sz*push
+    }
+    d.vx+=(ax-d.vx)*dt*11.0; d.vz+=(az-d.vz)*dt*11.0
+    let xx=d.x+d.vx*dt; let zz=d.z+d.vz*dt
+    if !blocked(g,xx,0.8,d.z,0.3,0.79) { d.x=xx } else { d.vx=0.0 }
+    if !blocked(g,d.x,0.8,zz,0.3,0.79) { d.z=zz } else { d.vz=0.0 }
+    d.stride+=dt*len(d.vx,0.0,d.vz)*6.55
+    g.swarm[i]=d
+}
+// A thrown bear flies, bites on contact and joins the chase when it lands.
+fn hurl(mut g:Game,i:u64,dt:f32) {
+    let d=g.swarm[i]
+    d.vy-=9.81*dt
+    let xx=clamp(d.x+d.vx*dt,-37.4,37.4); let zz=clamp(d.z+d.vz*dt,-29.4,45.4)
+    if blocked(g,xx,d.y,zz,0.18,0.18) { d.vx*= -0.2; d.vz*= -0.2 } else { d.x=xx; d.z=zz }
+    d.y+=d.vy*dt
+    let x=g.x-d.x; let z=g.z-d.z
+    if d.timer<1.5 && len(x,0.0,z)<0.62 && abs(d.y-g.y+0.5)<0.85 {
+        d.timer=2.0
+        d.vx*= -0.25; d.vz*= -0.25
+        hurt(mut g,7.0+g.giant.tier,-x,-z)
+    }
+    if d.y<=0.23 { d.y=0.23; d.climb=0.0; d.drop= -0.00001; d.vx=0.0; d.vz=0.0; d.vy=0.0; d.timer=1.2 }
+    g.swarm[i]=d
+}
+fn toss(mut g:Game) {
+    let i=vacant(g)
+    if i>31u64 { return }
+    let b=g.giant
+    let sx=std.f32.sin(b.yaw); let cz=std.f32.cos(b.yaw)
+    let x=b.x-sx*0.6; let z=b.z-cz*0.6; let y:f32=1.75
+    let l=len(g.x-x,0.0,g.z-z)
+    let t=0.55+0.045*l
+    spawn(mut g,i,x,z,0.0,0.0)
+    let d=g.swarm[i]
+    d.y=y; d.drop= -0.6; d.climb= -1.0; d.rage=1.0; d.timer=1.2
+    d.vx=(g.x+g.vx*0.25-x)/t; d.vz=(g.z+g.vz*0.25-z)/t
+    d.vy=(g.y-0.6-y)/t+4.905*t
+    g.swarm[i]=d
+    g.count+=1.0
+}
+
+// Nearest hit on head, trunk or legs. x is the distance, y is 1 for the head.
+fn giant_ray(g:Game,u:f32,v:f32,w:f32,limit:f32)->V {
+    let b=g.giant
+    let out=vec(limit+1.0,0.0,0.0)
+    if b.mode<1.0 || b.mode>3.0 || (b.mode==1.0 && b.joined<4.0) { return out }
+    let tall=if b.mode==1.0 { 0.45+0.55*b.joined/b.total } else { 1.0 }
+    let hs:[f32;3]=[1.47,0.92,0.36]
+    let rs:[f32;3]=[0.31,0.43,0.34]
+    for k in 0..3u64 {
+        let x=b.x-g.x; let y=b.y+hs[k]*tall-g.y; let z=b.z-g.z
+        let t=x*u+y*v+z*w
+        if t<0.0 { continue }
+        let off=len(x-t*u,y-t*v,z-t*w)
+        if off>=rs[k] { continue }
+        let at=t-std.f32.sqrt(rs[k]*rs[k]-off*off)
+        if at<limit && at<out.x { out=vec(hi(0.0,at),if k==0u64 { 1.0 } else { 0.0 },0.0) }
+    }
+    out
+}
+fn wound(mut g:Game,u:f32,w:f32,harm:f32) {
+    g.giant.hit=0.1
+    if g.giant.mode==1.0 { g.giant.ache=lo(g.giant.full*0.3,g.giant.ache+harm*0.5); return }
+    g.giant.hp-=harm
+    g.giant.vx+=u*0.16; g.giant.vz+=w*0.16
+    if g.giant.hp<=0.0 {
+        g.giant.hp=0.0
+        g.giant.mode=4.0
+        g.giant.clock=0.0
+        g.hit=3.0
+        for i in 0..32u64 { if g.swarm[i].hp>0.0 && g.swarm[i].climb>=1.0 { shed(mut g,i,u,w,true) } }
+        finish(mut g)
+        return
+    }
+    let left=hi(1.0,std.f32.floor(g.giant.hp/g.giant.full*g.giant.total+0.999))
+    if g.giant.joined<=left { return }
+    // Any bear may lose its grip, seldom the same limb twice.
+    let from=(rand(mut g)*31.9).to_u64()
+    for j in 0..32u64 {
+        let i=(from+j*7u64)%32u64
+        if g.swarm[i].hp>0.0 && g.swarm[i].climb>=1.0 {
+            g.hit=2.0
+            g.giant.struck=1.0
+            shed(mut g,i,u,w,false)
+            return
+        }
+    }
+}
+fn shed(mut g:Game,i:u64,u:f32,w:f32,all:bool) {
+    let a=rand(mut g)*6.283185
+    let s:f32=if all { 1.1 } else { 0.55 }
+    let x=u+std.f32.sin(a)*s; let z=w+std.f32.cos(a)*s
+    g.swarm[i].hp=0.0
+    knock(mut g,i,x,z,rand(mut g)<0.5,if all { 0.45+0.65*rand(mut g) } else { 0.72 })
+    g.giant.joined-=1.0
+    g.kills+=1.0
+    g.count-=1.0
+}
+
+fn stalk(mut g:Game,dt:f32) {
+    if g.giant.mode==0.0 { return }
+    let b=g.giant
+    b.clock+=dt
+    b.hit=hi(0.0,b.hit-dt)
+    b.rest=hi(0.0,b.rest-dt)
+    let x=g.x-b.x; let z=g.z-b.z; let l=len(x,0.0,z)
+    let aim=std.f32.atan2(-x,-z)-b.yaw
+    aim-=6.283185*std.f32.floor(aim/6.283185+0.5)
+    if b.mode<4.0 && b.attack<=0.55 { b.yaw+=clamp(aim,-dt*3.4,dt*3.4) }
+    if b.mode==1.0 {
+        let ready=b.joined>=b.total
+        for i in 0..32u64 { if g.swarm[i].hp>0.0 && g.swarm[i].slot>0.0 && g.swarm[i].climb<1.0 { ready=false } }
+        if ready { b.mode=2.0; b.clock=0.0; b.hp=b.full-b.ache }
+        g.giant=b
+        return
+    }
+    if b.mode==2.0 {
+        if b.clock>1.7 { b.mode=3.0; b.clock=0.0; b.rest=0.5 }
+        carry(mut g,b)
+        return
+    }
+    if b.mode==4.0 {
+        if b.clock>3.0 { b.mode=0.0 }
+        g.giant=b
+        return
+    }
+    let fury=1.0+0.35*(1.0-b.hp/b.full)
+    let sight=ray(g,b.x,1.2,b.z,x,0.0,z,1.0)>=1.0
+    if b.attack>0.0 {
+        let prev=b.attack
+        b.attack=hi(0.0,b.attack-dt)
+        if b.move_==1.0 {
+            b.vx*=1.0-lo(1.0,7.0*dt); b.vz*=1.0-lo(1.0,7.0*dt)
+            if prev>0.50 && b.attack<=0.50 && l<2.85 && sight { hurt(mut g,18.0+2.0*b.tier,-x,-z) }
+        } else if b.move_==2.0 {
+            if prev>1.2 && b.attack<=1.2 {
+                let far=lo(9.0,hi(0.0,l-1.75))
+                b.vx=x/l*far/0.8; b.vz=z/l*far/0.8
+            }
+            let t=clamp((1.2-b.attack)/0.8,0.0,1.0)
+            b.y=6.0*t*(1.0-t)
+            if prev>0.4 && b.attack<=0.4 {
+                b.y=0.0; b.vx=0.0; b.vz=0.0
+                g.giant.slam=1.0
+                // The shock runs along the ground. A jump clears it.
+                if l<3.6 && g.y<1.95 { hurt(mut g,(26.0+2.0*b.tier)*(1.0-l/5.0),-x,-z) }
+            }
+            if b.attack>1.2 { b.vx*=1.0-lo(1.0,9.0*dt); b.vz*=1.0-lo(1.0,9.0*dt) }
+        } else {
+            b.vx*=1.0-lo(1.0,7.0*dt); b.vz*=1.0-lo(1.0,7.0*dt)
+            if prev>0.55 && b.attack<=0.55 { g.giant.yaw=b.yaw; toss(mut g) }
+        }
+        if b.attack<=0.0 { b.rest=(0.55+0.7*rand(mut g))/fury }
+    } else {
+        let dx=x; let dz=z
+        if !sight || (l>1.6 && blocked(g,b.x+x/l*0.9,0.8,b.z+z/l*0.9,0.52,0.79)) {
+            let c=nearby(g,b.x,b.z)
+            let goal=c
+            let edges=[0u64,160u64,79u64,81u64]
+            for k in 0..4u64 {
+                let v=c+edges[k]-80u64
+                if g.cost[v]<g.cost[goal] { goal=v }
+            }
+            if abs(nav_x(c)-b.x)>0.62 || abs(nav_z(c)-b.z)>0.62 { goal=c }
+            dx=nav_x(goal)-b.x; dz=nav_z(goal)-b.z
+        }
+        let mag=len(dx,0.0,dz)
+        let speed=lo(5.6,2.5+0.32*b.tier)*fury
+        if l<2.0 && sight { speed=if l<1.7 { -1.2 } else { 0.0 } }
+        b.vx+=(dx*speed/mag-b.vx)*lo(1.0,dt*5.0); b.vz+=(dz*speed/mag-b.vz)*lo(1.0,dt*5.0)
+        if b.rest<=0.0 && sight {
+            let dice=rand(mut g)
+            if l<2.5 { b.move_=1.0; b.attack=1.05 }
+            else if l>3.2 && l<9.6 && dice<0.55 { b.move_=2.0; b.attack=1.75 }
+            else if l>4.5 && field(g)<g.crowd+2.0 { b.move_=3.0; b.attack=1.2 }
+            else { b.rest=0.5 }
+        }
+    }
+    let xx=clamp(b.x+b.vx*dt,-37.0,37.0); let zz=clamp(b.z+b.vz*dt,-29.0,45.0)
+    if !blocked(g,xx,0.95,b.z,0.45,0.9) { b.x=xx } else { b.vx=0.0 }
+    if !blocked(g,b.x,0.95,zz,0.45,0.9) { b.z=zz } else { b.vz=0.0 }
+    // A solid body: it gives way to the player, or shoves them if it cannot.
+    let ux=b.x-g.x; let uz=b.z-g.z; let gap=len(ux,0.0,uz)
+    if gap<1.3 && gap>0.001 {
+        let px=g.x+ux/gap*1.3; let pz=g.z+uz/gap*1.3
+        if !blocked(g,px,0.95,pz,0.45,0.9) { b.x=px; b.z=pz } else {
+            let qx=b.x-ux/gap*1.3; let qz=b.z-uz/gap*1.3
+            if !blocked(g,qx,g.y-0.71,qz,0.33,0.93) { g.x=qx; g.z=qz }
+        }
+    }
+    b.speed=len(b.vx,0.0,b.vz)
+    if b.y<=0.0 { b.stride+=dt*b.speed*1.75 }
+    b.slam=g.giant.slam
+    carry(mut g,b)
+}
+fn carry(mut g:Game,b:Giant) {
+    g.giant=b
+    for i in 0..32u64 {
+        if g.swarm[i].hp>0.0 && g.swarm[i].climb>=1.0 {
+            g.swarm[i].x=b.x; g.swarm[i].z=b.z; g.swarm[i].y=b.y+1.0
+            g.swarm[i].vx=b.vx; g.swarm[i].vz=b.vz
+        }
+    }
+}
+
+test "waves keep growing" {
+    let last:f32=0.0
+    for i in 1..60u64 {
+        let n=i.to_f32()
+        assert wave_size(n)>last && wave_crowd(n)<=24.0 && wave_speed(n)<8.0
+        last=wave_size(n)
+    }
+    assert boss_wave(3.0) && boss_wave(6.0) && boss_wave(99.0)
+    assert !boss_wave(1.0) && !boss_wave(4.0) && !boss_wave(100.0)
+}
+test "bears gather into a giant that falls apart" {
+    let g=empty()
+    init(mut g)
+    for i in 0..32u64 { g.swarm[i].hp=0.0 }
+    g.wave=2.0
+    wave(mut g)
+    assert g.giant.mode==1.0 && g.giant.total==12.0
+    let formed=false
+    for _ in 0..1600u64 {
+        g.hp=100.0
+        tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32)
+        if g.giant.mode==3.0 { formed=true; break }
+    }
+    assert formed && g.giant.joined==12.0
+    for _ in 0..43u64 { if g.giant.mode==3.0 { wound(mut g,0.0,1.0,1.0) } }
+    assert g.giant.joined<8.0 && g.giant.joined>3.0
+    for _ in 0..60u64 { if g.giant.mode==3.0 { wound(mut g,0.0,1.0,1.0) } }
+    assert g.giant.mode==4.0 && g.giant.joined==0.0
+    assert g.kills==12.0
+}
+test "steady fire cannot keep the giant from forming" {
+    let g=empty()
+    init(mut g)
+    for i in 0..32u64 { g.swarm[i].hp=0.0 }
+    g.wave=2.0
+    wave(mut g)
+    for _ in 0..1800u64 {
+        g.hp=100.0; g.ammo=30.0
+        let i=32u64
+        for j in 0..32u64 { if g.swarm[j].hp>0.0 && g.swarm[j].slot>0.0 && g.swarm[j].climb<1.0 && g.swarm[j].drop<=0.0 { i=j; break } }
+        if i<32u64 && g.giant.mode==1.0 {
+            let d=g.swarm[i]
+            let x=d.x-g.x; let y=d.y-g.y; let z=d.z-g.z; let l=len(x,y,z)
+            tick(mut g,0.01,std.f32.atan2(x,z),std.f32.atan2(y,len(x,0.0,z)),0.0,0.0,1u32)
+        } else { tick(mut g,0.01,0.0,0.0,0.0,0.0,0u32) }
+        if g.giant.mode==3.0 { break }
+    }
+    assert g.giant.mode==3.0 && g.kills<=6.0
+}

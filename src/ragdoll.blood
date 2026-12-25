@@ -1,0 +1,485 @@
+namespace game;
+
+// Articulated ragdolls. Ten rigid bones per bear, nine ball joints with cone
+// limits, solved by position-based dynamics. Contacts use impulses against the
+// ground and the level boxes. Lengths are metres, one pattern unit is 0.225 m.
+//
+// Bones: 0 torso, 1 head, 2-3 upper arms, 4-5 forearms and paws,
+// 6-7 thighs, 8-9 shins and feet. Even indices are the left side. Limb bones
+// run along their local Z axis, from the parent joint to the child joint.
+
+@repr(C)
+@derive(Copy)
+pub struct V { x: f32, y: f32, z: f32 }
+@repr(C)
+@derive(Copy)
+pub struct Q { x: f32, y: f32, z: f32, w: f32 }
+@repr(C)
+@derive(Copy)
+pub struct Bone {
+    p: V, q: Q, v: V, w: V,
+    // Joint anchors. The parent side, then this bone's own side.
+    a: V, b: V,
+}
+@repr(C)
+@derive(Copy)
+pub struct Doll {
+    life: f32, still: f32, tint: f32, age: f32,
+    // Strongest contact of the tick, for sound, dust and stuffing.
+    thump: f32, tx: f32, ty: f32, tz: f32,
+    bones: [Bone; 10],
+}
+
+fn vec(x:f32,y:f32,z:f32)->V { V{x:x,y:y,z:z} }
+fn V.add(a:V,b:V)->V { V{x:a.x+b.x,y:a.y+b.y,z:a.z+b.z} }
+fn V.sub(a:V,b:V)->V { V{x:a.x-b.x,y:a.y-b.y,z:a.z-b.z} }
+fn V.mul(a:V,s:f32)->V { V{x:a.x*s,y:a.y*s,z:a.z*s} }
+fn V.dot(a:V,b:V)->f32 { a.x*b.x+a.y*b.y+a.z*b.z }
+fn V.cross(a:V,b:V)->V { V{x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x} }
+fn V.size(a:V)->f32 { std.f32.sqrt(a.dot(a)) }
+fn V.unit(a:V)->V { a.mul(1.0/hi(0.000001,a.size())) }
+fn Q.unit(q:Q)->Q {
+    let s=1.0/hi(0.000001,std.f32.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w))
+    Q{x:q.x*s,y:q.y*s,z:q.z*s,w:q.w*s}
+}
+fn Q.times(a:Q,b:Q)->Q {
+    Q{
+        x:a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,
+        y:a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,
+        z:a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w,
+        w:a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z,
+    }
+}
+fn Q.back(q:Q)->Q { Q{x:-q.x,y:-q.y,z:-q.z,w:q.w} }
+fn Q.turn(q:Q,v:V)->V {
+    let u=vec(q.x,q.y,q.z)
+    let t=u.cross(v).mul(2.0)
+    v.add(t.mul(q.w)).add(u.cross(t))
+}
+// Rotate by a small world-space vector.
+fn Q.spin(q:Q,w:V)->Q {
+    let d=Q{x:w.x*0.5,y:w.y*0.5,z:w.z*0.5,w:0.0}.times(q)
+    Q{x:q.x+d.x,y:q.y+d.y,z:q.z+d.z,w:q.w+d.w}.unit()
+}
+fn heading(yaw:f32)->Q { Q{x:0.0,y:std.f32.sin(yaw*0.5),z:0.0,w:std.f32.cos(yaw*0.5)} }
+// Shortest rotation carrying +Z onto a unit direction.
+fn along(d:V)->Q {
+    if d.z < -0.9999 { return Q{x:1.0,y:0.0,z:0.0,w:0.0} }
+    Q{x:-d.y,y:d.x,z:0.0,w:1.0+d.z}.unit()
+}
+
+// Heavy trunk and head, light stuffed limbs. Rotation uses one scalar per
+// bone. It keeps a small plush stable at any time scale.
+fn lightness(i:u64)->f32 {
+    let m:[f32;10]=[0.83,1.18,7.5,7.5,5.6,5.6,5.2,5.2,4.2,4.2]
+    m[i]
+}
+fn swiftness(i:u64)->f32 {
+    let m:[f32;10]=[215.0,205.0,3900.0,3900.0,2700.0,2700.0,2800.0,2800.0,1900.0,1900.0]
+    m[i]
+}
+fn parent(i:u64)->u64 { if i<4u64 { 0u64 } else if i<6u64 { i-2u64 } else if i<8u64 { 0u64 } else { i-2u64 } }
+fn side(i:u64)->f32 { if i%2u64==0u64 { -1.0 } else { 1.0 } }
+
+// Neutral anchor on the parent, neutral direction and reach of every joint.
+fn socket(i:u64)->V {
+    let k=side(i)
+    if i==1u64 { return vec(0.0,0.0911,-0.003) }
+    if i<4u64 { return vec(k*0.0783,0.036,0.0) }
+    if i<6u64 { return vec(0.0,0.0,0.0341) }
+    if i<8u64 { return vec(k*0.0464,-0.0387,0.0) }
+    vec(0.0,0.0,0.0236)
+}
+fn tail(i:u64)->V {
+    if i==1u64 { return vec(0.0,-0.0563,0.002) }
+    vec(0.0,0.0,if i<4u64 { -0.0341 } else if i<6u64 { -0.0309 } else if i<8u64 { -0.0236 } else { -0.0236 })
+}
+fn neutral(i:u64)->V {
+    let k=side(i)
+    if i==1u64 { return vec(0.0,1.0,0.0) }
+    if i<4u64 { return vec(k*0.80,-0.55,-0.24) }
+    if i>=6u64 && i<8u64 { return vec(k*0.29,-0.85,-0.44) }
+    vec(0.0,0.0,1.0)
+}
+fn reach(i:u64)->f32 { if i==1u64 { 0.66 } else if i<4u64 { 1.42 } else if i<6u64 { 1.24 } else if i<8u64 { 1.13 } else { 1.12 } }
+
+fn rand(mut g:Game)->f32 {
+    g.seed=(g.seed*1103+12721)%65521
+    g.seed.to_f32()/65521.0
+}
+
+// A standing pose for a bear with no renderer attached. The display replaces
+// it with the exact animated pose before the first step.
+fn pose(mut d:Doll,x:f32,y:f32,z:f32,yaw:f32) {
+    let q=heading(yaw)
+    d.bones[0u64].p=vec(x,y+0.1755,z)
+    d.bones[0u64].q=q
+    for i in 1..10u64 {
+        let up=d.bones[parent(i)]
+        let b=d.bones[i]
+        b.q=if i==1u64 { q } else { along(up.q.turn(neutral(i).unit())) }
+        b.p=up.p.add(up.q.turn(socket(i))).sub(b.q.turn(tail(i)))
+        d.bones[i]=b
+    }
+}
+// Joint anchors follow the pose at death, then ease back to the pattern.
+fn attach(mut d:Doll) {
+    for i in 1..10u64 {
+        let up=d.bones[parent(i)]
+        let b=d.bones[i]
+        let at=if i==1u64 { up.p.add(up.q.turn(socket(i))) } else { b.p.add(b.q.turn(b.b)) }
+        if i==1u64 { b.b=b.q.back().turn(at.sub(b.p)) }
+        b.a=up.q.back().turn(at.sub(up.p))
+        d.bones[i]=b
+    }
+}
+@export("fps_pose")
+pub fn attach_pose(mut g:Game,i:u32) {
+    if i<24u32 {
+        let d=g.dolls[i.to_u64()]
+        attach(mut d)
+        g.dolls[i.to_u64()]=d
+    }
+}
+
+// Launch the bear along the bullet. The trunk takes the hit, the limbs stay
+// behind for an instant and whip after it.
+fn knock(mut g:Game,i:u64,u:f32,w:f32,head:bool,force:f32) {
+    let b=g.swarm[i]
+    // Take a free body, else the one that has been lying there longest.
+    let slot=0u64
+    let least:f32=1000.0
+    for j in 0..24u64 {
+        if g.dolls[j].life<least { least=g.dolls[j].life; slot=j }
+    }
+    let d=g.dolls[slot]
+    let l=hi(0.001,std.f32.sqrt(u*u+w*w))
+    let away=vec(u/l,0.0,w/l)
+    let flat=len(b.vx,0.0,b.vz)
+    let yaw=if flat>0.7 { std.f32.atan2(-b.vx,-b.vz) } else { std.f32.atan2(b.x-g.x,b.z-g.z) }
+    pose(mut d,b.x,hi(0.0,b.y-0.23),b.z,yaw)
+    let lift=if b.y>0.7 { 2.6 } else { 4.0 }+0.7*rand(mut g)
+    let push=(6.7+1.2*rand(mut g))*force
+    let flip=vec(away.z,0.0,-away.x)
+    let turn=flip.mul((if head { 12.5 } else { 7.2 })+2.6*rand(mut g))
+        .add(away.mul((rand(mut g)-0.5)*7.0)).add(vec(0.0,(rand(mut g)-0.5)*9.0,0.0))
+    for j in 0..10u64 {
+        let limb=d.bones[j]
+        let share:f32=if j==0u64 { 1.0 } else if j==1u64 { if head { 1.34 } else { 0.80 } } else { 0.34 }
+        limb.v=away.mul(push*share).add(vec(b.vx*0.16,lift*(0.36+0.64*share),b.vz*0.16))
+        limb.w=if j<2u64 { turn } else { vec(rand(mut g)-0.5,rand(mut g)-0.5,rand(mut g)-0.5).mul(17.0) }
+        limb.a=socket(j)
+        limb.b=if j==0u64 { vec(0.0,0.0,0.0) } else { tail(j) }
+        d.bones[j]=limb
+    }
+    attach(mut d)
+    // Bodies leave sooner when the street is crowded.
+    d.life=if g.wave>4.0 { 11.0 } else { 17.0 }
+    d.still=0.0
+    d.age=0.0
+    // The display reads this once to copy the pose of the bear that died.
+    d.thump= -1.0-i.to_f32()
+    d.tint=i.to_f32()+2.0*(g.wave-1.0)
+    g.dolls[slot]=d
+    g.body=slot.to_f32()
+}
+
+// Extra rounds keep juggling a body. Bullets carry on behind it.
+fn riddle(mut g:Game,skip:f32,u:f32,v:f32,w:f32,limit:f32) {
+    let dir=vec(u,v,w)
+    let eye=vec(g.x,g.y,g.z)
+    let best=limit
+    let doll=24u64
+    let part=0u64
+    for i in 0..24u64 {
+        let d=g.dolls[i]
+        if i.to_f32()==skip || d.life<=0.9 { continue }
+        for j in 0..10u64 {
+            let at=d.bones[j].p.sub(eye)
+            let t=at.dot(dir)
+            if t<0.0 || t>=best { continue }
+            let r:f32=if j==0u64 { 0.108 } else if j==1u64 { 0.121 } else { 0.05 }
+            if at.sub(dir.mul(t)).size()<r { best=t; doll=i; part=j }
+        }
+    }
+    if doll==24u64 { return }
+    let d=g.dolls[doll]
+    let at=eye.add(dir.mul(best))
+    for j in 0..10u64 {
+        let b=d.bones[j]
+        let share:f32=if j==part { 1.0 } else if j<2u64 { 0.62 } else { 0.24 }
+        b.v=b.v.add(dir.mul(3.3*share)).add(vec(0.0,(1.7+rand(mut g))*share,0.0))
+        if j==part {
+            let kick=at.sub(b.p).cross(dir)
+            b.w=b.w.add(kick.mul(lo(90.0,swiftness(j)*0.5)))
+        }
+        d.bones[j]=b
+    }
+    d.still=0.0
+    g.dolls[doll]=d
+    g.pulp=best
+    g.pulped=doll.to_f32()
+}
+
+fn hold(mut d:Doll,i:u64) {
+    let k=parent(i)
+    let a=d.bones[k]
+    let b=d.bones[i]
+    let ra=a.q.turn(b.a)
+    let rb=b.q.turn(b.b)
+    let gap=b.p.add(rb).sub(a.p.add(ra))
+    let c=gap.size()
+    if c>0.0000001 {
+        let n=gap.mul(1.0/c)
+        let ca=ra.cross(n)
+        let cb=rb.cross(n)
+        let s=c/(lightness(k)+lightness(i)+ca.dot(ca)*swiftness(k)+cb.dot(cb)*swiftness(i))
+        a.p=a.p.add(n.mul(s*lightness(k)))
+        b.p=b.p.sub(n.mul(s*lightness(i)))
+        a.q=a.q.spin(ca.mul(s*swiftness(k)))
+        b.q=b.q.spin(cb.mul(-s*swiftness(i)))
+    }
+    d.bones[k]=a
+    d.bones[i]=b
+}
+// Keep a direction of the child inside a cone fixed to the parent.
+fn cone(mut d:Doll,i:u64,rest:V,own:V,limit:f32) {
+    let k=parent(i)
+    let a=d.bones[k]
+    let b=d.bones[i]
+    let u=a.q.turn(rest)
+    let v=b.q.turn(own)
+    let angle=std.f32.acos(clamp(u.dot(v),-1.0,1.0))-limit
+    if angle<=0.0 { return }
+    let n=v.cross(u)
+    if n.size()<0.00001 { return }
+    let s=n.unit().mul(lo(0.35,angle*0.7)/(swiftness(k)+swiftness(i)))
+    d.bones[i].q=b.q.spin(s.mul(swiftness(i)))
+    d.bones[k].q=a.q.spin(s.mul(-swiftness(k)))
+}
+
+// One sphere against one plane. Position repair adds no speed. Restitution
+// and Coulomb friction go through an impulse at the contact point.
+fn touch(mut b:Bone,i:u64,at:V,n:V,depth:f32)->f32 {
+    let im=lightness(i)
+    let ii=swiftness(i)
+    b.p=b.p.add(n.mul(depth*0.8))
+    let r=at.sub(b.p)
+    let vn=b.v.add(b.w.cross(r)).dot(n)
+    if vn>=0.0 { return 0.0 }
+    let bounce:f32=if vn < -0.9 { 0.40 } else { 0.0 }
+    let rn=r.cross(n)
+    let j= -(1.0+bounce)*vn/(im+rn.dot(rn)*ii)
+    b.v=b.v.add(n.mul(j*im))
+    b.w=b.w.add(rn.mul(j*ii))
+    let slip=b.v.add(b.w.cross(r))
+    let flat=slip.sub(n.mul(slip.dot(n)))
+    let s=flat.size()
+    if s>0.0001 {
+        let t=flat.mul(1.0/s)
+        let rt=r.cross(t)
+        let f=lo(s/(im+rt.dot(rt)*ii),0.52*j)
+        b.v=b.v.sub(t.mul(f*im))
+        b.w=b.w.sub(rt.mul(f*ii))
+    }
+    -vn
+}
+fn balls(i:u64)->u64 { if i==0u64 { 2u64 } else if i==1u64 { 3u64 } else { 1u64 } }
+fn ball(i:u64,k:u64)->V {
+    if i==0u64 { return if k==0u64 { vec(0.0,0.020,0.0) } else { vec(0.0,-0.029,0.004) } }
+    if i==1u64 { return if k==0u64 { vec(0.0,0.0,0.0) } else { vec(if k==1u64 { -0.095 } else { 0.095 },0.071,0.0) } }
+    if i==4u64 || i==5u64 { return vec(0.0,0.0,0.029) }
+    if i>7u64 { return vec(0.0,0.0,0.024) }
+    vec(0.0,0.0,0.0)
+}
+fn fat(i:u64,k:u64)->f32 {
+    if i==0u64 { return 0.091 }
+    if i==1u64 { return if k==0u64 { 0.112 } else { 0.044 } }
+    if i==4u64 || i==5u64 { return 0.039 }
+    if i>7u64 { return 0.046 }
+    0.035
+}
+
+fn step_doll(mut g:Game,i:u64,dt:f32) {
+    let d=g.dolls[i]
+    d.life=hi(0.0,d.life-dt)
+    d.age+=dt
+    d.thump=0.0
+    // A body at rest costs nothing until another round wakes it.
+    if d.still>0.55 { g.dolls[i]=d; return }
+    // Only boxes within reach of this body take part.
+    let near=[Wall{x:0.0,y:0.0,z:0.0,a:0.0,b:0.0,c:0.0};12]
+    let count=0u64
+    let c=d.bones[0u64].p
+    for k in 0..g.n {
+        let b=g.walls[k]
+        if count<12u64 && abs(c.x-b.x)<b.a+0.56 && abs(c.y-b.y)<b.b+0.56 && abs(c.z-b.z)<b.c+0.56 {
+            near[count]=b
+            count+=1u64
+        }
+    }
+    let steps=clamp(dt*400.0+1.0,1.0,4.0).to_u64()
+    let h=dt/steps.to_f32()
+    let ease=lo(1.0,h*5.0)
+    for _ in 0..steps {
+        let last=d.bones
+        for j in 1..10u64 {
+            // Stuffed joints resist a little and drift back to their sewn shape.
+            let k=parent(j)
+            let a=d.bones[k]
+            let b=d.bones[j]
+            b.a=b.a.add(socket(j).sub(b.a).mul(ease))
+            b.b=b.b.add(tail(j).sub(b.b).mul(ease))
+            let own=if j==1u64 { vec(0.0,1.0,0.0) } else { vec(0.0,0.0,1.0) }
+            let pull=b.q.turn(own).cross(a.q.turn(neutral(j).unit())).mul(h*(if j==1u64 { 85.0 } else { 60.0 }))
+            let drag=a.w.sub(b.w).mul(lo(0.5,h*(if j==1u64 { 7.0 } else { 4.2 })))
+            let twist=pull.add(drag)
+            b.w=b.w.add(twist)
+            a.w=a.w.sub(twist.mul(swiftness(k)/swiftness(j)))
+            d.bones[k]=a
+            d.bones[j]=b
+        }
+        for j in 0..10u64 {
+            let b=d.bones[j]
+            b.v.y-=9.81*h
+            b.v=b.v.mul(1.0-0.16*h)
+            b.w=b.w.mul(1.0-0.55*h)
+            let fast=b.w.size()
+            if fast>42.0 { b.w=b.w.mul(42.0/fast) }
+            b.p=b.p.add(b.v.mul(h))
+            b.q=b.q.spin(b.w.mul(h))
+            d.bones[j]=b
+        }
+        for _ in 0..3u64 {
+            for j in 1..10u64 {
+                let own=if j==1u64 { vec(0.0,1.0,0.0) } else { vec(0.0,0.0,1.0) }
+                cone(mut d,j,neutral(j).unit(),own,reach(j))
+                hold(mut d,j)
+            }
+            cone(mut d,1u64,vec(0.0,0.0,1.0),vec(0.0,0.0,1.0),0.92)
+        }
+        for j in 0..10u64 {
+            let b=d.bones[j]
+            let old=last[j]
+            b.v=b.p.sub(old.p).mul(1.0/h)
+            let t=b.q.times(old.q.back())
+            let s=(if t.w<0.0 { -2.0 } else { 2.0 })/h
+            b.w=vec(t.x*s,t.y*s,t.z*s)
+            for k in 0..balls(j) {
+                let r=fat(j,k)
+                let q=b.p.add(b.q.turn(ball(j,k)))
+                let hit:f32=0.0
+                if q.y<r {
+                    hit=touch(mut b,j,vec(q.x,0.0,q.z),vec(0.0,1.0,0.0),r-q.y)
+                    b.w=b.w.mul(1.0-lo(0.5,3.4*h))
+                }
+                for m in 0..count {
+                    let box=near[m]
+                    let u=b.p.add(b.q.turn(ball(j,k)))
+                    let e=u.sub(vec(box.x,box.y,box.z))
+                    let f=vec(clamp(e.x,-box.a,box.a),clamp(e.y,-box.b,box.b),clamp(e.z,-box.c,box.c))
+                    let o=e.sub(f)
+                    let far=o.size()
+                    if far>=r { continue }
+                    let n=o.mul(1.0/hi(0.000001,far))
+                    let depth=r-far
+                    if far<0.00001 {
+                        // Centre inside the box. Leave through the nearest face.
+                        let px=box.a-abs(e.x)
+                        let py=box.b-abs(e.y)
+                        let pz=box.c-abs(e.z)
+                        if py<px && py<pz { n=vec(0.0,if e.y<0.0 { -1.0 } else { 1.0 },0.0); depth=r+py }
+                        else if px<pz { n=vec(if e.x<0.0 { -1.0 } else { 1.0 },0.0,0.0); depth=r+px }
+                        else { n=vec(0.0,0.0,if e.z<0.0 { -1.0 } else { 1.0 }); depth=r+pz }
+                    }
+                    hit=hi(hit,touch(mut b,j,u.sub(n.mul(r)),n,depth))
+                }
+                if hit>d.thump {
+                    d.thump=hit
+                    d.tx=b.p.x; d.ty=b.p.y; d.tz=b.p.z
+                }
+            }
+            d.bones[j]=b
+        }
+    }
+    let motion:f32=0.0
+    for j in 0..10u64 {
+        let b=d.bones[j]
+        motion=hi(motion,hi(b.v.size(),b.w.size()*0.07))
+    }
+    if motion<0.17 { d.still+=dt } else { d.still=0.0 }
+    g.dolls[i]=d
+}
+fn dolls(mut g:Game,dt:f32) {
+    for i in 0..24u64 {
+        if g.dolls[i].life>0.0 { step_doll(mut g,i,dt) }
+    }
+}
+
+test "a killed bear is thrown away from the shooter and settles" {
+    let g=empty()
+    init(mut g)
+    g.swarm[0u64].x=0.0
+    g.swarm[0u64].y=0.23
+    g.swarm[0u64].z=-5.0
+    g.swarm[0u64].drop= -0.6
+    g.swarm[0u64].hp=1.0
+    fire(mut g,0.0,-0.4243,0.9055)
+    assert g.kills==1.0 && g.dolls[0u64].life>0.0
+    let peak:f32=0.0
+    for _ in 0..84u64 {
+        dolls(mut g,0.0083)
+        peak=hi(peak,g.dolls[0u64].bones[0u64].p.y)
+    }
+    assert peak>0.55 && peak<2.2
+    assert g.dolls[0u64].bones[0u64].p.z> -2.6
+    for _ in 0..700u64 { dolls(mut g,0.0083) }
+    let d=g.dolls[0u64]
+    assert d.bones[0u64].p.z> -2.0 && d.bones[0u64].p.z<6.0
+    assert d.still>0.5
+    for j in 0..10u64 {
+        assert d.bones[j].p.y>0.02 && d.bones[j].p.y<0.45
+    }
+}
+test "joints stay together at every time scale" {
+    for speed in 1..9u64 {
+        let g=empty()
+        init(mut g)
+        wall(mut g,0.0,1.0,-3.0,6.0,2.0,0.6)
+        g.swarm[0u64].x=0.0
+        g.swarm[0u64].y=0.23
+        g.swarm[0u64].z=-5.0
+        g.swarm[0u64].drop= -0.6
+        g.swarm[0u64].hp=1.0
+        fire(mut g,0.0,-0.4243,0.9055)
+        let h=0.00104*speed.to_f32()
+        for _ in 0..(1700u64/speed) {
+            dolls(mut g,h)
+            let d=g.dolls[0u64]
+            for j in 1..10u64 {
+                let a=d.bones[parent(j)]
+                let b=d.bones[j]
+                let gap=b.p.add(b.q.turn(b.b)).sub(a.p.add(a.q.turn(b.a)))
+                assert gap.size()<0.035
+                assert b.p.z< -3.2 && b.p.y>0.0
+            }
+        }
+    }
+}
+test "a second burst wakes a resting body" {
+    let g=empty()
+    init(mut g)
+    g.swarm[0u64].x=0.0
+    g.swarm[0u64].y=0.23
+    g.swarm[0u64].z=-5.0
+    g.swarm[0u64].drop= -0.6
+    g.swarm[0u64].hp=1.0
+    fire(mut g,0.0,-0.4243,0.9055)
+    for _ in 0..800u64 { dolls(mut g,0.0083) }
+    let at=g.dolls[0u64].bones[0u64].p
+    let dir=at.sub(vec(g.x,g.y,g.z)).unit()
+    fire(mut g,dir.x,dir.y,dir.z)
+    assert g.pulp>0.0 && g.kills==1.0
+    for _ in 0..40u64 { dolls(mut g,0.0083) }
+    assert g.dolls[0u64].bones[0u64].p.sub(at).size()>0.3
+}
