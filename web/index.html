@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>DOUDOU — Paris 7ᵉ</title>
+<link rel="icon" href="data:,"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<style>
+*{box-sizing:border-box;touch-action:none;user-select:none;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;-webkit-touch-callout:none}
+:root{--accent:#ff4f00}
+body{margin:0;background:#111719;color:#fff;font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;overflow:hidden;font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}
+canvas,main,#touch{position:fixed;inset:0;width:100%;height:100%}#touch{inset:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);width:auto;height:auto}
+#hud{pointer-events:none}#scene{cursor:none}
+main{display:flex;flex-direction:column;justify-content:flex-end;animation:up .55s .1s cubic-bezier(.2,.8,.2,1) both}
+@keyframes up{from{transform:translateY(100%)}}
+button,input{font:inherit;color:inherit}
+button{background:none;border:0;padding:0;cursor:pointer}
+button:focus-visible{outline:3px solid #000;outline-offset:-3px}
+svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:square;flex:none}
+#band{position:relative;background:#fff;color:#000;display:grid;grid-template-columns:minmax(230px,23vw) minmax(190px,1.1fr) minmax(420px,1.9fr) auto auto;min-height:184px}
+#band>*{border-left:1px solid #000;padding:20px 24px 22px}
+#start{background:var(--accent);border:0;display:flex;flex-direction:column;justify-content:space-between;align-items:flex-start;text-align:left;font-weight:700;font-size:clamp(34px,3.7vw,58px);letter-spacing:-.045em;line-height:.95;transition:background .12s}
+#start svg{width:54px;height:30px;stroke-width:2.6;transition:transform .18s}
+#start:hover{background:#000;color:#fff}#start:hover svg{transform:translateX(12px)}
+#start:disabled{background:#e9e9ea;color:#000;cursor:default}#start:disabled svg{display:none}
+#copy{margin:0;font-size:clamp(17px,1.5vw,22px);font-weight:500;line-height:1.24;letter-spacing:-.02em;text-wrap:balance}
+#say{display:flex;flex-direction:column;justify-content:space-between;gap:12px}
+#foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px 18px;font-size:14px;line-height:1.2}#credit{margin:0}#lang{display:flex;gap:14px;margin:-12px 0}#lang button{padding:12px 0;text-decoration:underline;text-underline-offset:3px}#lang button:hover{color:var(--accent)}#lang [aria-pressed=true]{font-weight:700;text-decoration:none;color:inherit;cursor:default}#credit a{color:inherit;font-weight:700;text-underline-offset:3px}#credit a:hover{color:var(--accent)}
+h1{position:absolute;left:0;bottom:100%;margin:0;padding:.12em .2em .09em 24px;background:#fff;color:#000;font-size:clamp(46px,9vw,136px);line-height:.86;font-weight:700;letter-spacing:-.06em;border:0!important}
+.home h1{clip-path:inset(50%)}
+h2{display:none;margin:0;font-size:22px;letter-spacing:-.03em}
+#keys{display:grid;grid-template-columns:repeat(3,1fr);gap:0 24px;font-size:14px;line-height:1.2}
+#keys div{border-top:1px solid #b9b9bd;padding:8px 0 9px;display:flex;flex-direction:column;gap:1px}#keys div:nth-child(-n+3){border-top:0;padding-top:0}
+#keys b{font-size:16px;letter-spacing:-.01em}
+label{display:flex;flex-direction:column;gap:5px;font-size:14px}
+input[type=range]{appearance:none;-webkit-appearance:none;width:100%;height:18px;margin:0;background:linear-gradient(#000,#000) center/100% 1px no-repeat;cursor:pointer}
+input::-webkit-slider-thumb{-webkit-appearance:none;width:10px;height:18px;background:var(--accent);border:0;border-radius:0}input::-moz-range-thumb{width:10px;height:18px;background:var(--accent);border:0;border-radius:0}
+#best{min-width:138px}#best:empty{display:none}
+dl{margin:0;display:flex;gap:34px}dl div{display:flex;flex-direction:column-reverse;justify-content:flex-end}
+dt{font-size:14px;line-height:1.2;white-space:nowrap}dd{margin:0 0 8px;font-size:clamp(46px,5vw,76px);font-weight:700;letter-spacing:-.06em;line-height:.8;white-space:nowrap}
+main:not(.home) #band{grid-template-columns:minmax(230px,23vw) 1fr minmax(190px,.8fr) auto}main:not(.home) #help{display:none}
+main.paused #band{grid-template-columns:minmax(230px,23vw) auto minmax(420px,1fr) auto!important}main.paused #help{display:block!important}.paused #say{display:none}
+main:not(.home) #best{order:0}main:not(.home) #say{order:1}main:not(.home) nav{order:2}
+nav{display:flex;flex-direction:column;padding:0!important}
+nav button{flex:1;width:60px;display:grid;place-items:center;min-height:44px}nav button+button{border-top:1px solid #000}nav button:hover{background:#000;color:#fff}
+#keys div:last-child{grid-column:span 2}
+main:has(.open) #title{visibility:hidden}
+#controls,#back{display:none}
+@media(max-width:1080px),(max-height:560px){
+#band,main:not(.home) #band{grid-template-columns:minmax(150px,24vw) 1fr auto auto;min-height:104px}#band>*{padding:12px 16px}
+#start{font-size:28px}#start svg{width:36px;height:20px}#copy{font-size:16px}
+#controls{display:block}#best{min-width:0}dd{font-size:34px;margin-bottom:5px}dt{font-size:12px}dl{gap:20px}
+h1{padding-left:16px;font-size:clamp(40px,11vh,70px)}
+#band>#help{display:none;position:absolute;inset:auto 0 0;background:#fff;border:0;padding:18px 20px;z-index:1;font-size:14px}#band>#help.open{display:block}
+.open h2{display:block;margin-bottom:10px}#back{display:block;position:absolute;right:0;top:0;height:52px;width:60px}#keys{grid-template-columns:repeat(4,1fr);gap:0 18px}#keys div:nth-child(4){border-top:0;padding-top:0}#keys div:last-child{grid-column:auto}
+main:not(.home) #band>#help.open{display:block}main.paused #band{grid-template-columns:minmax(150px,24vw) 1fr auto!important}main.paused #help:not(.open){display:none!important}}
+@media(max-width:620px){
+#band,main:not(.home) #band,main.paused #band{grid-template-columns:1fr auto!important;padding-bottom:env(safe-area-inset-bottom)}
+#band>#say{grid-column:1/3;order:-2!important;border:0;padding:18px 20px 16px}#copy{font-size:19px}#band>#best{grid-column:1/3;order:-1!important;border-left:0;border-top:1px solid #000;padding:16px 20px}
+#band>#start{order:0;grid-row:auto;border:0;flex-direction:row;align-items:center;padding:0 20px;min-height:92px;font-size:38px}#band>nav{order:1;flex-direction:row}nav button{width:58px}nav button+button{border-top:0;border-left:1px solid #000}#full{display:none!important}
+dd{font-size:46px}#keys{grid-template-columns:1fr 1fr}#keys div:nth-child(3){border-top:1px solid #b9b9bd;padding-top:8px}#keys div:nth-child(4){border-top:1px solid #b9b9bd;padding-top:8px}
+h1{font-size:19vw;padding-left:20px}}
+@media(prefers-reduced-motion:reduce){main{animation:none}}
+#touch button{color:#fff;background:#10181ca3;border:1px solid #ffffff47;display:grid;place-items:center}
+#pause{position:absolute;top:15px;right:15px}
+#error{background:#141819;padding:20px;position:fixed;bottom:2vh;left:2vw;max-width:95vw}
+#touch{pointer-events:none}
+#touch button{pointer-events:auto;border-radius:50%;position:absolute;padding:0;width:54px;height:54px}
+#touch button:active,#touch .on{background:var(--accent)}
+#touch #fire{width:88px;height:88px;bottom:16%;right:5%}
+#fire svg{width:38px;height:38px}
+#touch #jump{bottom:min(16% + 104px,100% - 130px);right:4%}#touch #aim{width:62px;height:62px;bottom:calc(16% + 66px);right:calc(5% + 84px)}#touch #load{bottom:calc(16% - 8px);right:calc(5% + 102px)}
+#touch #fire2{width:66px;height:66px;left:5%;bottom:min(16% + 152px,100% - 124px)}
+#stick{position:absolute;bottom:16%;left:10%;width:112px;height:112px;border-radius:50%;border:1px solid #ffffff85;background:#10181c42}
+#nub{position:absolute;left:30px;top:30px;width:50px;height:50px;border-radius:50%;background:#ffffff80}
+@media(orientation:portrait){#stick{left:5%}#touch #fire2{display:none}}
+</style></head>
+<body>
+<canvas id="scene"></canvas><canvas id="hud"></canvas>
+<section id="touch" hidden>
+<span id="stick"><span id="nub"></span></span>
+<button id="fire" data-l="fire"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M1 12h6m10 0h6M12 1v6m0 10v6"/></svg></button>
+<button id="fire2" data-l="fire2"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M1 12h6m10 0h6M12 1v6m0 10v6"/></svg></button>
+<button id="jump" data-l="jump"><svg viewBox="0 0 24 24"><path d="M12 21V3m-7 7 7-7 7 7"/></svg></button>
+<button id="aim" data-l="aim"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/></svg></button>
+<button id="load" data-l="reload"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-7l3 3m0-6v6h-6"/></svg></button>
+<button id="pause" data-l="pause"><svg viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></svg></button>
+</section>
+<main id="menu" class="home">
+<section id="band">
+<h1 id="title">DOUDOU</h1>
+<button id="start" disabled><span id="action" data-w="loading">Loading…</span><svg viewBox="0 0 54 30"><path d="M2 15h48M37 3l13 12-13 12"/></svg></button>
+<div id="say"><p id="copy" data-w="intro"></p><div id="foot"><p id="credit"><span data-w="credit"></span><a href="https://x.com/ISM4ROS" target="_blank" rel="noopener">x.com/ISM4ROS</a></p><div id="lang"><button data-lang="en" lang="en">English</button><button data-lang="fr" lang="fr">Français</button></div></div></div>
+<div id="help"><h2 data-w="help"></h2>
+<div id="keys"><div><b data-w="k0"></b><span data-w="move"></span></div><div><b data-w="k1"></b><span data-w="fire"></span></div><div><b data-w="k2"></b><span data-w="aim"></span></div><div><b data-w="k3"></b><span data-w="run"></span></div><div><b data-w="k4"></b><span data-w="jump"></span></div><div><b>R</b><span data-w="reload"></span></div><div><b data-w="k6"></b><span data-w="pause"></span></div><div><label><span data-w="speed"></span><input id="sensitivity" type="range" min="0.35" max="2.5" step=".05" value="1"></label></div></div>
+<button id="back" data-l="close"><svg viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></svg></button></div>
+<dl id="best"></dl>
+<nav>
+<button id="controls" data-l="help"><svg viewBox="0 0 24 24"><path d="M2 6h20v12H2zM6 10h.1M10 10h.1M14 10h.1M18 10h.1M8 14h8"/></svg></button>
+<button id="volume" data-l="mute"><svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3Z"/><path id="waves" d="M16 8q4 4 0 8m3-11q7 7 0 14"/></svg></button>
+<button id="full" data-l="full"><svg viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg></button>
+</nav></section>
+</main><div id="error" hidden></div>
+<script>
+function fail(e){let out=document.getElementById('error');out.hidden=false;out.textContent=e.message||e}
+onerror=(m,f,l,c,e)=>fail(e||m);onunhandledrejection=e=>fail(e.reason)
+</script>
+<script type="module">/*BUNDLE*/</script></body></html>
